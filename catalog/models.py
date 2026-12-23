@@ -3,7 +3,17 @@
 from decimal import ROUND_HALF_UP, Decimal
 
 from django.db import models
-from django.db.models import Count, Sum
+from django.db.models import Count, Prefetch, Sum
+
+
+class ProductQuerySet(models.QuerySet):
+    def with_list_data(self):
+        """목록에 필요한 종류·재료·재고·리뷰를 상품 수와 무관한 쿼리 수로 미리 읽는다."""
+        return self.select_related("category").prefetch_related(
+            Prefetch("ingredients", Ingredient.objects.order_by("name"), to_attr="sorted_ingredients"),
+            Prefetch("stocks", Stock.objects.filter(store__is_open=True), to_attr="open_stock_rows"),
+            Prefetch("reviews", Review.objects.filter(is_hidden=False), to_attr="visible_reviews"),
+        )
 
 
 class Category(models.Model):
@@ -45,13 +55,18 @@ class Product(models.Model):
     is_active = models.BooleanField(default=True, help_text="False면 판매 중지")
     ingredients = models.ManyToManyField(Ingredient, related_name="products", blank=True)
 
+    objects = ProductQuerySet.as_manager()
+
     def __str__(self):
         return self.name
 
     @property
     def ingredient_names(self):
         """재료 이름을 가나다순으로 최대 3개, 나머지는 '외 N개'로 줄인다. (요구사항 R3)"""
-        names = [i.name for i in self.ingredients.order_by("name")]
+        ingredients = getattr(self, "sorted_ingredients", None)
+        if ingredients is None:
+            ingredients = self.ingredients.order_by("name")
+        names = [i.name for i in ingredients]
         if len(names) <= 3:
             return ", ".join(names)
         return f"{', '.join(names[:3])} 외 {len(names) - 3}개"
@@ -59,13 +74,20 @@ class Product(models.Model):
     @property
     def stock_total(self):
         """영업 중인 매장의 재고만 더한다. 휴업 매장 재고는 팔 수 없으므로 빼야 한다. (요구사항 R4)"""
+        rows = getattr(self, "open_stock_rows", None)
+        if rows is not None:
+            return sum(row.quantity for row in rows)
         total = self.stocks.filter(store__is_open=True).aggregate(total=Sum("quantity"))["total"]
         return total or 0
 
     @property
     def rating_summary(self):
         """숨김 리뷰를 뺀 평균 별점을 소수 첫째 자리까지(둘째 자리에서 반올림) 보여 준다. (요구사항 R5)"""
-        agg = self.reviews.filter(is_hidden=False).aggregate(total=Sum("rating"), count=Count("id"))
+        reviews = getattr(self, "visible_reviews", None)
+        if reviews is None:
+            agg = self.reviews.filter(is_hidden=False).aggregate(total=Sum("rating"), count=Count("id"))
+        else:
+            agg = {"total": sum(r.rating for r in reviews), "count": len(reviews)}
         if not agg["count"]:
             return "리뷰 없음"
         average = (Decimal(agg["total"]) / Decimal(agg["count"])).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
